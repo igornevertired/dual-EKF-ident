@@ -5,29 +5,28 @@
 
 Состояние ``X`` размерности **13** в порядке столбцов матрицы ``F`` из MATLAB (см. комментарии
 внутри ``build_bins_ofk_2ch_matrices``). Измерений — **4** (φ, λ, Vn, Ve), как в ``MODELING_1.m``.
+
+Оси. Модель ошибок записана в осях «север, восток, вниз» (NED). БИНС ведёт ``Cbn`` из
+связанных осей FX1 (вперёд, вверх, вправо) в оси «север, вверх, восток», поэтому матрица
+перехода «связанные → NED» — ``C_NED = T·Cbn``, где ``T`` переставляет оси N,Up,E → N,E,D.
+В MATLAB вместо неё бралась ``C2`` по углам ``C_ANG(C1)``; ``C_ANG`` рассчитан на другую
+конвенцию матрицы, и углы получались неверными (курс ≈102°, крен 90° в горизонтальном полёте).
+Смещения ДУС/ДЛУ в состоянии — в связанных осях FX1, как показания ``w_m``, ``a_m``.
 """
 
 from __future__ import annotations
 
 import numpy as np
 
-from ..common.c_ang import c_ang
 from ..common.earthmodel import earthmodel
 
+# N, Up, E → N, E, D
+_T_NUE_TO_NED = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]])
 
-def _build_C2(psi: float, theta: float, gamma: float) -> np.ndarray:
-    """Матрица ``C2`` как в строках 6–14 ``BINS_OFK_2ch.m``."""
-    ct, st = np.cos(theta), np.sin(theta)
-    cp, sp = np.cos(psi), np.sin(psi)
-    cg, sg = np.cos(gamma), np.sin(gamma)
-    return np.array(
-        [
-            [ct * cp, -cg * sp + sg * st * cp, sg * sp + cp * st * cg],
-            [ct * sp, cg * cp + sg * st * sp, -sg * cp + cg * st * sp],
-            [-st, sg * ct, cg * ct],
-        ],
-        dtype=float,
-    )
+
+def body_to_ned(cbn: np.ndarray) -> np.ndarray:
+    """Матрица перехода из связанных осей FX1 в оси NED по ``Cbn`` БИНС (связанные → N,Up,E)."""
+    return _T_NUE_TO_NED @ np.asarray(cbn, dtype=float)
 
 
 def build_bins_ofk_2ch_matrices(
@@ -44,15 +43,14 @@ def build_bins_ofk_2ch_matrices(
     a_body_b
         Ускорение в связанной СК (выход акселерометровой линии), м/с².
     cbn
-        Матрица перехода (как ``C1`` в MATLAB перед ``C_ANG``).
+        Матрица ориентации БИНС: связанные оси FX1 → N, Up, E (``C1`` в MATLAB).
     np_bins
         Навиг. вектор БИНС в соглашении симулятора: ``[Vn, V_h_stored, Ve, h, φ, λ]``.
-        По MATLAB ``V_h = -NP1(2)`` берётся ``V_h = -np_bins[1]``.
+        По MATLAB ``V_h = -NP1(2)`` (скорость вниз) берётся ``V_h = -np_bins[1]``.
     dt_nav
         Шаг между обновлениями ГНСС (``dt_gnss``), с — нужен только для расчёта ``Q``.
     """
-    psi, theta, gamma = c_ang(np.asarray(cbn, dtype=float))
-    c2 = _build_C2(float(psi), float(theta), float(gamma))
+    c2 = body_to_ned(cbn)  # связанные → NED (в MATLAB — C2 по углам C_ANG)
 
     alt = float(np_bins[3])
     fi = float(np_bins[4])
@@ -62,9 +60,10 @@ def build_bins_ofk_2ch_matrices(
     ve = float(np_bins[2])
 
     n_vec = c2 @ np.asarray(a_body_b, dtype=float).reshape(3)
-    _gg, r_meridian, r_prime_vert, _gtg = earthmodel(alt, fi, lm)
-    rn_m = r_meridian
-    re_m = r_prime_vert
+    # EARTHMODEL: R1 — первый вертикал, R2 — меридиан ([Gg, Re, Rn] = EARTHMODEL в MATLAB)
+    _gg, r1, r2, _gtg = earthmodel(alt, fi, lm)
+    rn_m = r2
+    re_m = r1
 
     o33 = np.zeros((3, 3))
     o23 = np.zeros((2, 3))
@@ -190,38 +189,39 @@ def build_bins_ofk_6ch_matrices(
         a_body_b, cbn, np_bins, dt_nav
     )
 
-    psi, theta, gamma = c_ang(np.asarray(cbn, dtype=float))
-    c2 = _build_C2(float(psi), float(theta), float(gamma))
+    c2 = body_to_ned(cbn)
     n_vec = c2 @ np.asarray(a_body_b, dtype=float).reshape(3)
-    nx, ny, nz = float(n_vec[0]), float(n_vec[1]), float(n_vec[2])
+    nx, ny = float(n_vec[0]), float(n_vec[1])
+    c_up = -c2[2, :]  # строка «вверх» матрицы связанные → географические
 
     alt = float(np_bins[3])
     fi = float(np_bins[4])
     lm = float(np_bins[5])
     vn = float(np_bins[0])
     ve = float(np_bins[2])
-    gg, rn_m, re_m, _gtg = earthmodel(alt, fi, lm)
+    gg, r1, r2, _gtg = earthmodel(alt, fi, lm)  # R1 — первый вертикал, R2 — меридиан
     ue = 7292115.0e-11
     g_up = float(gg[1])
 
     f15 = np.zeros((15, 15), dtype=float)
     f15[:13, :13] = f13
-    # Вертикаль из механизации _navigation (Vh вверх):
+    # Вертикаль из механизации _navigation (Vh вверх, δV_h = −δV_D):
     # δV̇_h: ориентация, ДЛУ, кориолис/перенос от δVn,δVe,δφ, гравитация от δh.
-    f15[13, 0:3] = np.array([ny, -nx, 0.0], dtype=float)
-    f15[13, 3] = 2.0 * vn / re_m
-    f15[13, 4] = 2.0 * ve / rn_m + 2.0 * ue * np.cos(fi)
+    # Ориентация: δV̇ = φ×n (как F21), компонента «вверх» = −(φx·ny − φy·nx).
+    f15[13, 0:3] = np.array([-ny, nx, 0.0], dtype=float)
+    f15[13, 3] = 2.0 * vn / r2
+    f15[13, 4] = 2.0 * ve / r1 + 2.0 * ue * np.cos(fi)
     f15[13, 5] = -2.0 * ue * np.sin(fi) * ve
-    f15[13, 7:10] = c2[2, :]
-    f15[13, 14] = 2.0 * abs(g_up) / rn_m
+    f15[13, 7:10] = c_up
+    f15[13, 14] = 2.0 * abs(g_up) / r1
     f15[14, 13] = 1.0
-    # Обратная связь: δVh в горизонтальные ускорения (перенос).
-    f15[3, 13] = -vn / re_m
-    f15[4, 13] = -ve / rn_m
+    # Обратная связь: δVh в горизонтальные ускорения (перенос и кориолис).
+    f15[3, 13] = -vn / r2
+    f15[4, 13] = -ve / r1 - 2.0 * ue * np.cos(fi)
 
     g15 = np.zeros((15, 6), dtype=float)
     g15[:13, :] = g13
-    g15[13, 3:6] = c2[2, :]
+    g15[13, 0:3] = c_up  # шум ДЛУ (столбцы 0–2, как у горизонтальных скоростей)
 
     h15 = np.zeros((6, 15), dtype=float)
     h15[:4, :13] = h4
