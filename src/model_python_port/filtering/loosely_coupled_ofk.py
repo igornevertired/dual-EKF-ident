@@ -45,7 +45,13 @@ def initial_state() -> np.ndarray:
     return np.zeros(N_STATE, dtype=float)
 
 
-def initial_covariance() -> np.ndarray:
+def initial_covariance(
+    sig_gyro: float | None = None, sig_accel: float | None = None
+) -> np.ndarray:
+    """P₀ ОФК-1. ``sig_gyro`` (рад/с) и ``sig_accel`` (м/с²) — СКО смещений,
+    если ИИМ отличается от штатного (по умолчанию — значения табл. 3)."""
+    _sg = _SIG_GYRO if sig_gyro is None else float(sig_gyro)
+    _sa = _SIG_ACCEL if sig_accel is None else float(sig_accel)
     sig2 = np.array(
         [
             _SIG_ATT[0] ** 2,
@@ -55,12 +61,12 @@ def initial_covariance() -> np.ndarray:
             _SIG_V ** 2,
             _SIG_LL ** 2,
             _SIG_LL ** 2,
-            _SIG_ACCEL ** 2,
-            _SIG_ACCEL ** 2,
-            _SIG_ACCEL ** 2,
-            _SIG_GYRO ** 2,
-            _SIG_GYRO ** 2,
-            _SIG_GYRO ** 2,
+            _sa ** 2,
+            _sa ** 2,
+            _sa ** 2,
+            _sg ** 2,
+            _sg ** 2,
+            _sg ** 2,
             _SIG_V ** 2,
             _SIG_H ** 2,
         ],

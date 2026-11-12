@@ -60,10 +60,20 @@ class InsErrorGen:
     | generate (dt)    | белый шум ДУС/ДЛУ |
     """
 
-    def __init__(self, seed: int = 42):
+    def __init__(
+        self,
+        seed: int = 42,
+        gyro_bias_dph: float = 0.003,
+        accel_bias_ug: float = 25.0,
+    ):
+        """``gyro_bias_dph`` — СКО смещения ДУС, °/ч; ``accel_bias_ug`` — СКО смещения ДЛУ, мкg.
+
+        По умолчанию — навигационный класс (табл. 3). Для статьи можно задать
+        более грубый ИИМ, например 1 °/ч и 500 мкg.
+        """
         rng = np.random.default_rng(seed)
-        self.dw_bias = rng.normal(0.0, 0.003 * _DEG_HR, 3)  # табл. 3
-        self.da_bias = rng.normal(0.0, 25.0e-6 * 9.80665, 3)  # 25 µg
+        self.dw_bias = rng.normal(0.0, float(gyro_bias_dph) * _DEG_HR, 3)  # табл. 3
+        self.da_bias = rng.normal(0.0, float(accel_bias_ug) * 1.0e-6 * 9.80665, 3)
         self.kmw = _diag_scale(rng, _SIGKMW)
         self.kma = _diag_scale(rng, _SIGKMA)
         self.fiw = _misalignment(rng, _SIGFIW)

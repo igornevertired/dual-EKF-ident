@@ -61,6 +61,7 @@ from ..filtering.ofk2_ekf import (
     I_DTH,
     I_DV,
     _ABS_FLOOR,
+    Ofk2Signals,
     build_z_kinematics,
     ekf_step as ofk2_step,
     initial_covariance as ofk2_initial_covariance,
@@ -71,6 +72,7 @@ from ..filtering.ofk2_theory import (
     ESTIMATED_PARAM_INDICES,
     FROZEN_PARAM_INDICES,
     ofk2_jacobian_at_trim,
+    path_angle_from_x,
     theory_vector,
 )
 
@@ -91,7 +93,36 @@ def run_simulation(
     elevator_extra_t0: tuple[float, ...] = (),
     aero_step_t: float | None = None,
     aero_step_scale: dict[int, float] | None = None,
+    seed_imu: int = 42,
+    seed_gnss: int = 123,
+    ofk2_source: str = "ofk1",
+    throttle_hold: tuple[float, float] | None = None,
+    imu_gyro_bias_dph: float = 0.003,
+    imu_accel_bias_ug: float = 25.0,
+    verbose: bool = True,
 ):
+    """Один прогон замкнутого контура.
+
+    Параметры для серий статьи (значения по умолчанию = прежнее поведение):
+
+    seed_imu, seed_gnss
+        Зёрна генераторов ошибок ДУС/ДЛУ и шума ГНСС (для Монте-Карло).
+    ofk2_source
+        Откуда ОФК-2 берёт α, V, q, θ:
+        ``"ofk1"``  — выходы ОФК-1 (с учётом ``ofk1_feedback``), основной вариант;
+        ``"bins"``  — сырое автономное решение БИНС и показания ДУС без поправок;
+        ``"truth"`` — идеальные значения из FX1 (нижняя граница ошибки).
+    throttle_hold
+        Интервал ``(t0, t1)``, на котором РУД фиксируется на балансировочном
+        значении (автомат тяги отключён). ``None`` — автомат тяги работает всегда.
+    imu_gyro_bias_dph, imu_accel_bias_ug
+        СКО смещений ДУС (°/ч) и ДЛУ (мкg). По умолчанию — навигационный класс;
+        те же значения передаются в P₀ ОФК-1.
+    verbose
+        Печатать ли прогресс.
+    """
+    if ofk2_source not in ("ofk1", "bins", "truth"):
+        raise ValueError(f"ofk2_source: {ofk2_source!r}")
     # ------------------------------------------------------------------
     # ЭТАП 0. Старт (один раз)
     # Получаем: x, u, q, cbn, np_bins, x_ofk=0, P₀ ОФК-1, trim и x_ofk2.
@@ -113,11 +144,18 @@ def run_simulation(
         [v_nav0[0], v_nav0[1], v_nav0[2], x[10], x[12], x[13]], dtype=float
     )
 
-    gen = InsErrorGen(42)
-    rng_gnss = np.random.default_rng(123)
+    gen = InsErrorGen(
+        int(seed_imu),
+        gyro_bias_dph=float(imu_gyro_bias_dph),
+        accel_bias_ug=float(imu_accel_bias_ug),
+    )
+    rng_gnss = np.random.default_rng(int(seed_gnss))
 
     x_ofk = ofk1_initial_state()
-    p_ofk = ofk1_initial_covariance()
+    p_ofk = ofk1_initial_covariance(
+        sig_gyro=float(imu_gyro_bias_dph) * np.pi / 180.0 / 3600.0,
+        sig_accel=float(imu_accel_bias_ug) * 1.0e-6 * G0,
+    )
 
     ofk2_theory = ofk2_jacobian_at_trim(
         sim["x0"], sim["u0"], la, thetatr=float(sim["thetatr"])
@@ -211,6 +249,9 @@ def run_simulation(
                 elevator_3211_t0=float(elevator_3211_t0),
                 elevator_3211_unit=float(elevator_3211_unit),
             )
+            if throttle_hold is not None and throttle_hold[0] <= t < throttle_hold[1]:
+                u = np.asarray(u, dtype=float).copy()
+                u[0] = float(sim["u0"][0])
 
         # --------------------------------------------------------------
         # ЭТАП 2. Сырые ДУС и ДЛУ
@@ -273,12 +314,20 @@ def run_simulation(
         # Cbn — напрямую с БИНС (научрук: поправка φ̂ почти не даёт).
         # --------------------------------------------------------------
         if logs.gnss_idx > 0 and (i + 1) % step_ofk2 == 0:
-            np_cons, w_cons, cbn_cons, a_cons = consumer_outputs(
-                np_bins, w_m, cbn, a_m, x_ofk, feedback=ofk1_feedback
-            )
-            sig = signals_from_sensors(
-                np_cons, cbn_cons, w_cons, a_cons, x[16], trim, throttle=x[15]
-            )
+            if ofk2_source == "truth":
+                sig = _signals_from_truth(x, af_bi_b, trim)
+            else:
+                np_cons, w_cons, cbn_cons, a_cons = consumer_outputs(
+                    np_bins,
+                    w_m,
+                    cbn,
+                    a_m,
+                    x_ofk,
+                    feedback=(ofk1_feedback and ofk2_source == "ofk1"),
+                )
+                sig = signals_from_sensors(
+                    np_cons, cbn_cons, w_cons, a_cons, x[16], trim, throttle=x[15]
+                )
             if az0 is None:
                 az0 = sig.az
             if not ofk2_seeded:
@@ -351,7 +400,7 @@ def run_simulation(
                     p_sp=p_ofk2,
                 )
 
-        if i % 20000 == 0:
+        if verbose and i % 20000 == 0:
             v = np.sqrt(x[0] ** 2 + x[1] ** 2 + x[2] ** 2)
             print(f"t={t:.1f}s  H={x[10]:.1f}m  V={v:.1f}m/s  Vn={v_nav[0]:.2f}m/s")
 
@@ -365,6 +414,29 @@ def run_simulation(
         ofk2_q_std=ofk2_q_std,
         aero_step_t=aero_step_t,
         ofk1_feedback=ofk1_feedback,
+    )
+
+
+def _signals_from_truth(x: np.ndarray, af_bi_b: np.ndarray, trim: dict) -> Ofk2Signals:
+    """Идеальные входы ОФК-2 из состояния FX1 (эталон для сравнения)."""
+    alpha = float(-np.arctan2(x[1], x[0] if abs(x[0]) > 1e-9 else 1e-9))
+    v = float(np.sqrt(x[0] ** 2 + x[1] ** 2 + x[2] ** 2))
+    theta = float(path_angle_from_x(x))
+    q = float(x[5])
+    de = float(x[16]) * np.pi / 180.0
+    return Ofk2Signals(
+        alpha=alpha,
+        v=v,
+        theta=theta,
+        q=q,
+        az=float(af_bi_b[1]) / G0,
+        de=de,
+        da=alpha - trim["alpha0"],
+        dq=q - trim["q0"],
+        dde=de - trim["delta_e0"],
+        dv=v - trim["v0"],
+        dtheta=theta - trim["theta0"],
+        ddt=float(x[15]) - trim.get("delta_t0", 0.0),
     )
 
 
