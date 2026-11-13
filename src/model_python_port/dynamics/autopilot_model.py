@@ -95,12 +95,13 @@ def elevator_maneuver_active(
     amp_deg: float = 3.0,
     t0_3211: float = 10.0,
     unit_3211: float = 1.0,
+    t0_doublet: float = 10.0,
 ) -> bool:
     """True на интервале, где программа δV ненулевая (или только что была)."""
     if not kind:
         return False
     if kind == "doublet":
-        return abs(elevator_doublet_deg(time, extra_t0=extra_t0)) > 0.0
+        return abs(elevator_doublet_deg(time, t0=float(t0_doublet), extra_t0=extra_t0)) > 0.0
     if kind == "3211":
         return (
             abs(
@@ -124,10 +125,11 @@ def elevator_program_deg(
     extra_t0: tuple[float, ...] = (),
     t0_3211: float = 10.0,
     unit_3211: float = 1.0,
+    t0_doublet: float = 10.0,
 ) -> float:
     if kind == "doublet":
         return elevator_doublet_deg(
-            time, amp_deg=float(doublet_amp_deg), extra_t0=extra_t0
+            time, t0=float(t0_doublet), amp_deg=float(doublet_amp_deg), extra_t0=extra_t0
         )
     if kind == "3211":
         return elevator_3211_deg(
@@ -153,6 +155,7 @@ def autopilot(
     elevator_extra_t0: tuple[float, ...] = (),
     elevator_3211_t0: float = 10.0,
     elevator_3211_unit: float = 1.0,
+    elevator_doublet_t0: float = 10.0,
 ):
     """
     Управление u = [δT, δV, δN, δE].
@@ -177,6 +180,7 @@ def autopilot(
         amp_deg=float(elevator_doublet_amp_deg),
         t0_3211=float(elevator_3211_t0),
         unit_3211=float(elevator_3211_unit),
+        t0_doublet=float(elevator_doublet_t0),
     ):
         # не гасим вход: только trim + программа
         U[1] = float(u0[1]) + elevator_program_deg(
@@ -186,6 +190,7 @@ def autopilot(
             extra_t0=elevator_extra_t0,
             t0_3211=float(elevator_3211_t0),
             unit_3211=float(elevator_3211_unit),
+            t0_doublet=float(elevator_doublet_t0),
         )
 
     return np.clip(U, UMIN, UMAX)

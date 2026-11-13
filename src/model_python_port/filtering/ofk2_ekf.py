@@ -130,6 +130,25 @@ def process_noise(dt: float, *, q_std: float = 0.0) -> np.ndarray:
     return q
 
 
+def turbulence_process_noise(
+    par: np.ndarray, dt: float, *, sigma: float, scale: float, v0: float
+) -> np.ndarray:
+    """Шум движения от порывов ветра для блока [δα, δq, δV, δθ].
+
+    БИНС измеряет кинематические α и V, а аэродинамика зависит от воздушных:
+    α_возд = α − w_г/V, V_возд = V − u_г. Порыв входит в правые части как
+    −[Lα, Mα, Xα, Θα]·w_г/V − [L_V, M_V, X_V, Θ_V]·u_г. Порыв — марковский
+    процесс с СКО σ и временем корреляции τ = scale/V; как белый шум его
+    спектральная плотность ≈ 2σ²τ.
+    """
+    p_ = np.asarray(par, dtype=float)
+    tau = float(scale) / max(float(v0), 1.0)
+    psd = 2.0 * float(sigma) ** 2 * tau
+    g_w = np.array([p_[0], p_[5], p_[11], p_[15]]) / max(float(v0), 1.0)
+    g_u = np.array([p_[3], p_[8], p_[13], p_[17]])
+    return psd * float(dt) * (np.outer(g_w, g_w) + np.outer(g_u, g_u))
+
+
 def _pin_frozen(
     x: np.ndarray,
     p: np.ndarray,
@@ -283,6 +302,10 @@ _I_M = slice(N_L, N_L + N_M)
 _I_X = slice(N_L + N_M, N_L + N_M + N_X)
 _I_T = slice(N_L + N_M + N_X, N_L + N_M + N_X + N_TH)
 _I_XDT = PARAM_NAMES.index("Xδt")
+# Модель порывов (если включена): (V0, τ). Состояние дополняется w_г, u_г, м/с.
+_GUST: tuple[float, float] | None = None
+I_GW = N_STATE
+I_GU = N_STATE + 1
 _N_SUB = 4
 
 
@@ -301,7 +324,12 @@ def _meas_jacobian() -> np.ndarray:
 
 def _rhs(par: np.ndarray, s: np.ndarray, dde: float, dde_dot: float, ddt: float) -> np.ndarray:
     """Правая часть (15) + Xδt ΔδT. s = [δα, δq, δV, δθ]."""
-    da, dq, dv, dth = s
+    da, dq, dv, dth = s[:4]
+    if s.size > 4:
+        # аэродинамика — по воздушным α и V: α_в = α − w_г/V0, V_в = V − u_г
+        v0, tau = _GUST
+        gw, gu = s[4], s[5]
+        da, dv = da - gw / v0, dv - gu
     l, m, xx, tt = par[_I_L], par[_I_M], par[_I_X], par[_I_T]
     # (15) строка 2: δα, +Δωz, δB, ΔV, Δθ
     da_dot = l @ np.array([da, dq, dde, dv, dth])
@@ -311,7 +339,55 @@ def _rhs(par: np.ndarray, s: np.ndarray, dde: float, dde_dot: float, ddt: float)
     dv_dot = xx @ np.array([da, dde, dv, dth]) + par[_I_XDT] * ddt
     # (15) строка 3: нет Δωz
     dth_dot = tt @ np.array([da, dde, dv, dth])
+    if s.size > 4:
+        return np.array([da_dot, dq_dot, dv_dot, dth_dot, -gw / tau, -gu / tau], dtype=float)
     return np.array([da_dot, dq_dot, dv_dot, dth_dot], dtype=float)
+
+
+def _rhs_batch(par: np.ndarray, s: np.ndarray, dde: float, dde_dot: float, ddt: float) -> np.ndarray:
+    """То же, что _rhs, для пачки состояний: par (B, N_PARAM), s (B, 4)."""
+    da, dq, dv, dth = s[:, :4].T
+    if s.shape[1] > 4:
+        v0, tau = _GUST
+        gw, gu = s[:, 4], s[:, 5]
+        da, dv = da - gw / v0, dv - gu
+    one = np.ones_like(da)
+    l, m, xx, tt = par[:, _I_L], par[:, _I_M], par[:, _I_X], par[:, _I_T]
+    v_l = np.stack([da, dq, dde * one, dv, dth], axis=1)
+    v_m = np.stack([da, dq, dde * one, dv, dth, dde_dot * one], axis=1)
+    v_x = np.stack([da, dde * one, dv, dth], axis=1)
+    cols = [
+        np.einsum("ij,ij->i", l, v_l),
+        np.einsum("ij,ij->i", m, v_m),
+        np.einsum("ij,ij->i", xx, v_x) + par[:, _I_XDT] * ddt,
+        np.einsum("ij,ij->i", tt, v_x),
+    ]
+    if s.shape[1] > 4:
+        cols += [-gw / tau, -gu / tau]
+    return np.stack(cols, axis=1)
+
+
+def _propagate_hist_batch(xb: np.ndarray, dt: float, de_hist: np.ndarray, dt_hist: np.ndarray | None) -> np.ndarray:
+    """RK4 по отсчётам истории δe, δT сразу для пачки состояний xb (B, N_STATE)."""
+    de_hist = np.asarray(de_hist, dtype=float)
+    n = de_hist.size - 1
+    tt = np.zeros_like(de_hist) if dt_hist is None else np.asarray(dt_hist, dtype=float)
+    h = dt / n
+    par = xb[:, :N_PARAM]
+    s = xb[:, N_PARAM:].copy()
+    for j in range(n):
+        de_a, de_b = de_hist[j], de_hist[j + 1]
+        t_a, t_b = tt[j], tt[j + 1]
+        de_m, t_m = 0.5 * (de_a + de_b), 0.5 * (t_a + t_b)
+        de_dot_j = (de_b - de_a) / h
+        k1 = _rhs_batch(par, s, de_a, de_dot_j, t_a)
+        k2 = _rhs_batch(par, s + 0.5 * h * k1, de_m, de_dot_j, t_m)
+        k3 = _rhs_batch(par, s + 0.5 * h * k2, de_m, de_dot_j, t_m)
+        k4 = _rhs_batch(par, s + h * k3, de_b, de_dot_j, t_b)
+        s = s + h / 6.0 * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+    out = xb.copy()
+    out[:, N_PARAM:] = s
+    return out
 
 
 def _propagate(
@@ -322,14 +398,40 @@ def _propagate(
     ddt0: float,
     ddt1: float,
     dde_dot: float,
+    de_hist: np.ndarray | None = None,
+    dt_hist: np.ndarray | None = None,
 ) -> np.ndarray:
-    """RK4 на _N_SUB подшагах; δe, δT — линейно между отсчётами k−1 и k.
+    """RK4 на подшагах; δe, δT — линейно между соседними отсчётами.
+
+    Если переданы ``de_hist``/``dt_hist`` (равномерные отсчёты на [t_{k−1}, t_k],
+    оба конца включены), подшаги совпадают с интервалами между отсчётами —
+    так в прогноз попадает фактический закон отклонения руля (датчик положения
+    руля на борту опрашивается с частотой в сотни герц). Иначе — _N_SUB подшагов
+    и линейная интерполяция между двумя отсчётами ОФК-2 (исходный вариант).
 
     Эйлер на dt=0.2 с при короткопериодическом движении (|λ|≈0.8 1/с)
     и δe, взятый на конце интервала, дают смещение M*, L* на 10–20 %.
     """
     par = x[:N_PARAM]
     s = x[N_PARAM:].copy()
+    if de_hist is not None:
+        de_hist = np.asarray(de_hist, dtype=float)
+        n = de_hist.size - 1
+        tt = np.zeros_like(de_hist) if dt_hist is None else np.asarray(dt_hist, dtype=float)
+        h = dt / n
+        for j in range(n):
+            de_a, de_b = de_hist[j], de_hist[j + 1]
+            t_a, t_b = tt[j], tt[j + 1]
+            de_m, t_m = 0.5 * (de_a + de_b), 0.5 * (t_a + t_b)
+            de_dot_j = (de_b - de_a) / h
+            k1 = _rhs(par, s, de_a, de_dot_j, t_a)
+            k2 = _rhs(par, s + 0.5 * h * k1, de_m, de_dot_j, t_m)
+            k3 = _rhs(par, s + 0.5 * h * k2, de_m, de_dot_j, t_m)
+            k4 = _rhs(par, s + h * k3, de_b, de_dot_j, t_b)
+            s = s + h / 6.0 * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+        x_pred = x.copy()
+        x_pred[N_PARAM:] = s
+        return x_pred
     h = dt / _N_SUB
     for j in range(_N_SUB):
         ta, tm, tb = j / _N_SUB, (j + 0.5) / _N_SUB, (j + 1) / _N_SUB
@@ -354,14 +456,29 @@ def _predict(
     dde_prev: float | None = None,
     ddt: float = 0.0,
     ddt_prev: float | None = None,
+    dde_hist: np.ndarray | None = None,
+    ddt_hist: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     dde0 = float(dde) if dde_prev is None else float(dde_prev)
     ddt0 = float(ddt) if ddt_prev is None else float(ddt_prev)
-    args = (float(dt), dde0, float(dde), ddt0, float(ddt), float(dde_dot))
+    args = (float(dt), dde0, float(dde), ddt0, float(ddt), float(dde_dot), dde_hist, ddt_hist)
+    cols = list(_ESTIMATED) + [I_DA, I_DQ, I_DV, I_DTH] + list(range(N_STATE, x.size))
+    n_x = x.size
+    if dde_hist is not None:
+        # Вся пачка (номинал + ± возмущения) интегрируется одним проходом.
+        eps = np.array([1.0e-6 * max(1.0, abs(float(x[i]))) for i in cols])
+        xb = np.repeat(x[None, :], 1 + 2 * len(cols), axis=0)
+        for k, i in enumerate(cols):
+            xb[1 + 2 * k, i] += eps[k]
+            xb[2 + 2 * k, i] -= eps[k]
+        yb = _propagate_hist_batch(xb, float(dt), dde_hist, ddt_hist)
+        f = np.eye(n_x, dtype=float)
+        for k, i in enumerate(cols):
+            f[:, i] = (yb[1 + 2 * k] - yb[2 + 2 * k]) / (2.0 * eps[k])
+        return yb[0], f
     x_pred = _propagate(x, *args)
     # F — численно (центральные разности) по оцениваемым и δα, δq, δV, δθ
-    f = np.eye(N_STATE, dtype=float)
-    cols = list(_ESTIMATED) + [I_DA, I_DQ, I_DV, I_DTH]
+    f = np.eye(n_x, dtype=float)
     for i in cols:
         e = 1.0e-6 * max(1.0, abs(float(x[i])))
         xp, xm = x.copy(), x.copy()
@@ -385,15 +502,34 @@ def ekf_step(
     dde_prev: float | None = None,
     ddt: float = 0.0,
     ddt_prev: float | None = None,
+    dde_hist: np.ndarray | None = None,
+    ddt_hist: np.ndarray | None = None,
     x_theta: float = 0.0,
     param_fixed: np.ndarray | None = None,
     r: np.ndarray | None = None,
     q_std: float = 0.0,
+    q_motion_extra: np.ndarray | None = None,
+    gust: tuple[float, float, float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Шаг EKF. Измерение Z = [δα, δq, δV, δθ]. Lv — на trim, если передан param_fixed."""
     del x_theta
-    x = np.asarray(x, dtype=float).reshape(N_STATE)
+    global _GUST
+    x = np.asarray(x, dtype=float).reshape(-1)
     p = np.asarray(p, dtype=float)
+    q_gust = None
+    if gust is not None:
+        # Порывы как два марковских состояния (σ, масштаб L, V0): τ = L/V0
+        g_sig, g_scale, g_v0 = (float(v) for v in gust)
+        tau = g_scale / max(g_v0, 1.0)
+        _GUST = (max(g_v0, 1.0), tau)
+        if x.size == N_STATE:
+            x = np.concatenate([x, np.zeros(2)])
+            p2 = np.zeros((N_STATE + 2, N_STATE + 2))
+            p2[:N_STATE, :N_STATE] = p
+            p2[I_GW, I_GW] = p2[I_GU, I_GU] = g_sig**2
+            p = p2
+        q_gust = g_sig**2 * (1.0 - np.exp(-2.0 * float(dt) / tau))
+    n_x = x.size
     x, p = _pin_frozen(x, p, param_fixed)
     dt = float(dt)
     if r is None:
@@ -408,15 +544,24 @@ def ekf_step(
     x_pred, f = _predict(
         x, dt, float(dde), dde_dot=float(dde_dot),
         dde_prev=dde_prev, ddt=float(ddt), ddt_prev=ddt_prev,
+        dde_hist=dde_hist, ddt_hist=ddt_hist,
     )
     x_pred, _ = _pin_frozen(x_pred, p, param_fixed)
-    p_pred = f @ p @ f.T + process_noise(dt, q_std=q_std)
+    q_proc = np.zeros((n_x, n_x))
+    q_proc[:N_STATE, :N_STATE] = process_noise(dt, q_std=q_std)
+    if q_gust is not None:
+        q_proc[I_GW, I_GW] = q_proc[I_GU, I_GU] = q_gust
+    p_pred = f @ p @ f.T + q_proc
+    if q_motion_extra is not None:
+        # дополнительный шум движения (порывы ветра), блок [δα, δq, δV, δθ]
+        p_pred[N_PARAM:, N_PARAM:] += np.asarray(q_motion_extra, dtype=float)
     p_pred = 0.5 * (p_pred + p_pred.T)
     _, p_pred = _pin_frozen(x_pred, p_pred, param_fixed)
 
     z = np.array([float(da), float(dq), float(dv), float(dtheta)], dtype=float)
     z_pred = _predict_z(x_pred)
-    h = _meas_jacobian()
+    h = np.zeros((N_MEAS, n_x))
+    h[:, :N_STATE] = _meas_jacobian()
 
     delta = z - z_pred
     ph_t = p_pred @ h.T
@@ -430,7 +575,7 @@ def ekf_step(
     innov_prior = delta.copy()
     sqrt_s = np.sqrt(np.maximum(np.diag(s), 1e-30))
     x_new = x_pred + k @ delta
-    ik = np.eye(N_STATE) - k @ h
+    ik = np.eye(n_x) - k @ h
     p_new = 0.5 * (
         (ik @ p_pred @ ik.T + k @ r @ k.T) + (ik @ p_pred @ ik.T + k @ r @ k.T).T
     )

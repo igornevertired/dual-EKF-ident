@@ -191,12 +191,16 @@ def consumer_outputs(
     x_ofk: np.ndarray,
     *,
     feedback: bool,
+    cbn_correction: int = 0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """NP, ω, Cbn и a, которые видит ОФК-2. БИНС не меняется.
 
-    Cbn — сырой с БИНС (научрук: поправка φ̂ почти не даёт).
+    ``cbn_correction`` — 0: Cbn сырой с БИНС (вариант научрука);
+    ±1: Cbn поправляется на оценку углов платформы φ̂ ОФК-1 (знак — конвенция).
     """
     cbn_out = np.asarray(cbn, dtype=float).copy()
+    if feedback and cbn_correction:
+        cbn_out = correct_cbn_output(cbn_out, x_ofk, sign=cbn_correction)
     if feedback:
         return (
             correct_nav_output(np_bins, x_ofk),
@@ -210,3 +214,16 @@ def consumer_outputs(
         np.asarray(cbn, dtype=float).copy(),
         np.asarray(a_m, dtype=float).reshape(3).copy(),
     )
+
+
+def _phi_nhe(x_corr: np.ndarray) -> np.ndarray:
+    """Углы платформы ОФК-1 (N, E, D) → оси навигационной СК симулятора (N, H, E)."""
+    x = np.asarray(x_corr, dtype=float).reshape(-1)
+    return np.array([x[0], -x[2], x[1]], dtype=float)
+
+
+def correct_cbn_output(cbn: np.ndarray, x_corr: np.ndarray, *, sign: int = 1) -> np.ndarray:
+    """Cbn для потребителей с поправкой на оценку углов платформы φ̂ (малые углы)."""
+    ph = float(sign) * _phi_nhe(x_corr)
+    sk = np.array([[0.0, -ph[2], ph[1]], [ph[2], 0.0, -ph[0]], [-ph[1], ph[0], 0.0]])
+    return (np.eye(3) + sk) @ np.asarray(cbn, dtype=float)

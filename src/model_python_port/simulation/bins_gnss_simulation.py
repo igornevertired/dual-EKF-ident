@@ -37,6 +37,8 @@ if __name__ == "__main__" and not __package__:
         sys.path.insert(0, str(_root))
     __package__ = "src.model_python_port"
 
+from collections import deque
+
 import numpy as np
 
 from ..dynamics.autopilot_model import autopilot
@@ -65,12 +67,14 @@ from ..filtering.ofk2_ekf import (
     build_z_kinematics,
     ekf_step as ofk2_step,
     initial_covariance as ofk2_initial_covariance,
+    measurement_covariance as ofk2_measurement_covariance,
     initial_state as ofk2_initial_state,
     signals_from_sensors,
 )
 from ..filtering.ofk2_theory import (
     ESTIMATED_PARAM_INDICES,
     FROZEN_PARAM_INDICES,
+    _long_rates,
     ofk2_jacobian_at_trim,
     path_angle_from_x,
     theory_vector,
@@ -82,10 +86,21 @@ def run_simulation(
     dt: float = 1e-3,
     dt_gnss: float = 0.1,
     dt_ofk2: float = 0.1,
+    ofk2_input_hz: float | None = None,
+    log_truth_rates: bool = False,
+    log_meas_err: bool = False,
+    ofk1_cbn_correction: int = 0,
+    ofk2_r_from_ofk1: float = 0.0,
+    turb_sigma: float = 0.0,
+    turb_scale: float = 300.0,
+    turb_t0: float = 0.0,
+    seed_turb: int = 777,
+    ofk2_turb_sigma: float = 0.0,
     elevator_doublet_amp_deg: float = 5.0,
     elevator_maneuver: str | None = "doublet",
     elevator_3211_t0: float = 10.0,
     elevator_3211_unit: float = 1.0,
+    elevator_doublet_t0: float = 10.0,
     ofk1_feedback: bool = True,
     coeff_start_err: float = 0.3,
     ofk2_start_scale: float | None = None,
@@ -150,6 +165,8 @@ def run_simulation(
         accel_bias_ug=float(imu_accel_bias_ug),
     )
     rng_gnss = np.random.default_rng(int(seed_gnss))
+    rng_turb = np.random.default_rng(int(seed_turb))
+    gust = float(turb_sigma) * rng_turb.standard_normal(2)
 
     x_ofk = ofk1_initial_state()
     p_ofk = ofk1_initial_covariance(
@@ -198,10 +215,23 @@ def run_simulation(
 
     dt_ofk2 = float(dt_ofk2)
     step_ofk2 = max(1, int(round(dt_ofk2 / dt)))
+    # История δe, δT внутри шага ОФК-2 (датчик положения руля, РУД).
+    # None — прежний вариант: только отсчёты на концах шага.
+    if ofk2_input_hz:
+        step_in = max(1, int(round(1.0 / (float(ofk2_input_hz) * dt))))
+        if step_ofk2 % step_in:
+            raise ValueError("шаг ОФК-2 должен быть кратен периоду опроса руля")
+        in_buf: deque | None = deque(maxlen=step_ofk2 // step_in + 1)
+    else:
+        step_in = 0
+        in_buf = None
     step_gnss = max(1, int(round(dt_gnss / dt)))
     n_steps = int(tmodel / dt)
     logs = SimLogs(int(tmodel / dt_gnss) + 1, n_steps // step_ofk2 + 1)
 
+    truth_rows: list = []
+    meas_rows: list = []
+    truth_step = max(1, int(round(0.02 / dt)))
     ap_count = 0
     ap_steps = int(0.01 / dt)
     a_last = np.zeros(3, dtype=float)
@@ -227,6 +257,15 @@ def run_simulation(
         fx1 = lambda xx, uu, tt: fx1_func(xx, uu, tt, la)
         result = rk4_step(fx1, t - dt, dt, x, u)
         x = result[0]
+        if turb_sigma > 0.0:
+            # Турбулентность: продольный и вертикальный порывы в связанной СК —
+            # марковские процессы 1-го порядка (упрощённая модель Драйдена),
+            # масштаб turb_scale, м. В FX1 входят через состояния ветра x[19], x[20].
+            _a = np.exp(-max(float(x[0]), 1.0) * dt / float(turb_scale))
+            _b = float(turb_sigma) * np.sqrt(1.0 - _a * _a)
+            gust = _a * gust + _b * rng_turb.standard_normal(2)
+            if t >= turb_t0:
+                x[19], x[20] = gust[0], gust[1]
         af_bi_b = result[2]
         wbi_b = result[3]
         cgb = c_gb(x[8], x[6], x[7])
@@ -248,6 +287,7 @@ def run_simulation(
                 elevator_extra_t0=tuple(elevator_extra_t0),
                 elevator_3211_t0=float(elevator_3211_t0),
                 elevator_3211_unit=float(elevator_3211_unit),
+                elevator_doublet_t0=float(elevator_doublet_t0),
             )
             if throttle_hold is not None and throttle_hold[0] <= t < throttle_hold[1]:
                 u = np.asarray(u, dtype=float).copy()
@@ -313,7 +353,23 @@ def run_simulation(
         # Прогноз: интеграл α̇,q̇,V̇,θ̇. Коррекция: Z=[δα,δq,δV,δθ] после ОФК-1.
         # Cbn — напрямую с БИНС (научрук: поправка φ̂ почти не даёт).
         # --------------------------------------------------------------
+        if in_buf is not None and (i + 1) % step_in == 0:
+            in_buf.append((
+                float(x[16]) * np.pi / 180.0 - trim["delta_e0"],
+                float(x[15]) - trim.get("delta_t0", 0.0),
+            ))
+        # Истинные отклонения и производные (50 Гц) — для «эффективного» эталона:
+        # наилучшей линейной модели вдоль фактической траектории манёвра.
+        if log_truth_rates and (i + 1) % truth_step == 0:
+            ts = _signals_from_truth(x, af_bi_b, trim)
+            truth_rows.append((t, ts.da, ts.dq, ts.dde, ts.dv, ts.dtheta, ts.ddt,
+                               *_long_rates(x, u, la)))
         if logs.gnss_idx > 0 and (i + 1) % step_ofk2 == 0:
+            if in_buf is not None and len(in_buf) == in_buf.maxlen:
+                hist = np.asarray(in_buf, dtype=float)
+                dde_hist, ddt_hist = hist[:, 0], hist[:, 1]
+            else:
+                dde_hist = ddt_hist = None
             if ofk2_source == "truth":
                 sig = _signals_from_truth(x, af_bi_b, trim)
             else:
@@ -324,18 +380,29 @@ def run_simulation(
                     a_m,
                     x_ofk,
                     feedback=(ofk1_feedback and ofk2_source == "ofk1"),
+                    cbn_correction=ofk1_cbn_correction,
                 )
                 sig = signals_from_sensors(
                     np_cons, cbn_cons, w_cons, a_cons, x[16], trim, throttle=x[15]
                 )
             if az0 is None:
                 az0 = sig.az
+            if log_meas_err:
+                _ts = _signals_from_truth(x, af_bi_b, trim)
+                meas_rows.append((t, sig.da - _ts.da, sig.dq - _ts.dq,
+                                  sig.dv - _ts.dv, sig.dtheta - _ts.dtheta))
             if not ofk2_seeded:
                 x_ofk2[I_DA] = sig.da
                 x_ofk2[I_DQ] = sig.dq
                 x_ofk2[I_DV] = sig.dv
                 x_ofk2[I_DTH] = sig.dtheta
                 ofk2_seeded = True
+            r_ofk2 = None
+            if ofk2_r_from_ofk1 > 0.0 and ofk2_source == "ofk1" and ofk1_feedback:
+                r_ofk2 = ofk2_measurement_covariance() + float(ofk2_r_from_ofk1) * _ofk1_meas_cov(
+                    np_bins, w_m, cbn, a_m, x_ofk, p_ofk, x[16], trim, x[15],
+                    ofk1_cbn_correction,
+                )
             z_ofk2 = build_z_kinematics(
                 sig.alpha, sig.q, sig.v, sig.theta, sig.de, trim
             )
@@ -368,8 +435,15 @@ def run_simulation(
                 dde_prev=dde_prev,
                 ddt=sig.ddt,
                 ddt_prev=ddt_prev,
+                dde_hist=dde_hist,
+                ddt_hist=ddt_hist,
                 param_fixed=th_vec,
+                r=r_ofk2,
                 q_std=float(ofk2_q_std),
+                gust=(
+                    (ofk2_turb_sigma, turb_scale, trim["v0"])
+                    if ofk2_turb_sigma > 0.0 else None
+                ),
             )
             logs.write_ofk2(
                 t=t,
@@ -404,7 +478,7 @@ def run_simulation(
             v = np.sqrt(x[0] ** 2 + x[1] ** 2 + x[2] ** 2)
             print(f"t={t:.1f}s  H={x[10]:.1f}m  V={v:.1f}m/s  Vn={v_nav[0]:.2f}m/s")
 
-    return logs.finalize(
+    out = logs.finalize(
         sim=sim,
         sp_theory=ofk2_theory,
         th_vec=th_vec,
@@ -415,6 +489,35 @@ def run_simulation(
         aero_step_t=aero_step_t,
         ofk1_feedback=ofk1_feedback,
     )
+    if log_truth_rates:
+        # столбцы: t, δα, δq, δδe, δV, δθ, δδT, α̇, q̇, V̇, θ̇
+        out["truth_rates"] = np.asarray(truth_rows, dtype=float)
+    out["ofk2_P_final"] = np.asarray(p_ofk2, dtype=float).copy()
+    if log_meas_err:
+        # столбцы: t, ошибки измерений ОФК-2 δα, δq, δV, δθ (измерено − истина)
+        out["meas_err"] = np.asarray(meas_rows, dtype=float)
+    return out
+
+
+def _ofk1_meas_cov(np_bins, w_m, cbn, a_m, x_ofk, p_ofk, de_deg, trim, throttle, cbn_corr):
+    """Ковариация ошибок измерений ОФК-2 [δα, δq, δV, δθ], наведённая ошибкой оценки ОФК-1.
+
+    R₁ = J·P₁·Jᵀ, J = ∂(α, q, V, θ)/∂x̂ ОФК-1 — численно, через те же поправки
+    потребителю, что и в контуре.
+    """
+    def _z(xo):
+        npc, wc, cc, ac = consumer_outputs(np_bins, w_m, cbn, a_m, xo, feedback=True,
+                                           cbn_correction=cbn_corr)
+        sg = signals_from_sensors(npc, cc, wc, ac, de_deg, trim, throttle=throttle)
+        return np.array([sg.da, sg.dq, sg.dv, sg.dtheta])
+    z0 = _z(x_ofk)
+    jac = np.zeros((4, x_ofk.size))
+    for j in range(x_ofk.size):
+        h = max(np.sqrt(max(p_ofk[j, j], 0.0)), 1e-12)
+        xp = x_ofk.copy()
+        xp[j] += h
+        jac[:, j] = (_z(xp) - z0) / h
+    return jac @ p_ofk @ jac.T
 
 
 def _signals_from_truth(x: np.ndarray, af_bi_b: np.ndarray, trim: dict) -> Ofk2Signals:
