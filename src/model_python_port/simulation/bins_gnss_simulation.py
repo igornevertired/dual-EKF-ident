@@ -391,7 +391,9 @@ def run_simulation(
                 _ts = _signals_from_truth(x, af_bi_b, trim)
                 meas_rows.append((t, sig.da - _ts.da, sig.dq - _ts.dq,
                                   sig.dv - _ts.dv, sig.dtheta - _ts.dtheta))
-            if not ofk2_seeded:
+            # First sample sets the time origin. Predict only between observations.
+            first_sample = not ofk2_seeded
+            if first_sample:
                 x_ofk2[I_DA] = sig.da
                 x_ofk2[I_DQ] = sig.dq
                 x_ofk2[I_DV] = sig.dv
@@ -429,7 +431,7 @@ def run_simulation(
                 dq=sig.dq,
                 dv=sig.dv,
                 dde=sig.dde,
-                dt=dt_ofk2,
+                dt=0.0 if first_sample else dt_ofk2,
                 dtheta=sig.dtheta,
                 dde_dot=dde_dot,
                 dde_prev=dde_prev,

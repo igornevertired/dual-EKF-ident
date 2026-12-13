@@ -153,16 +153,17 @@ def _pin_frozen(
     x: np.ndarray,
     p: np.ndarray,
     param_fixed: np.ndarray | None,
+    frozen: np.ndarray = _FROZEN,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Lv держится на trim; его P обнуляется."""
     if param_fixed is None:
         return x, p
     fixed = np.asarray(param_fixed, dtype=float).reshape(N_PARAM)
     x = x.copy()
-    x[_FROZEN] = fixed[_FROZEN]
+    x[frozen] = fixed[frozen]
     p = p.copy()
-    p[_FROZEN, :] = 0.0
-    p[:, _FROZEN] = 0.0
+    p[frozen, :] = 0.0
+    p[:, frozen] = 0.0
     return x, p
 
 
@@ -458,11 +459,12 @@ def _predict(
     ddt_prev: float | None = None,
     dde_hist: np.ndarray | None = None,
     ddt_hist: np.ndarray | None = None,
+    estimated: np.ndarray = _ESTIMATED,
 ) -> tuple[np.ndarray, np.ndarray]:
     dde0 = float(dde) if dde_prev is None else float(dde_prev)
     ddt0 = float(ddt) if ddt_prev is None else float(ddt_prev)
     args = (float(dt), dde0, float(dde), ddt0, float(ddt), float(dde_dot), dde_hist, ddt_hist)
-    cols = list(_ESTIMATED) + [I_DA, I_DQ, I_DV, I_DTH] + list(range(N_STATE, x.size))
+    cols = list(estimated) + [I_DA, I_DQ, I_DV, I_DTH] + list(range(N_STATE, x.size))
     n_x = x.size
     if dde_hist is not None:
         # Вся пачка (номинал + ± возмущения) интегрируется одним проходом.
@@ -510,8 +512,14 @@ def ekf_step(
     q_std: float = 0.0,
     q_motion_extra: np.ndarray | None = None,
     gust: tuple[float, float, float] | None = None,
+    freeze_thrust: bool = False,
+    innovation_stats: list | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Шаг EKF. Измерение Z = [δα, δq, δV, δθ]. Lv — на trim, если передан param_fixed."""
+    if freeze_thrust and param_fixed is None:
+        raise ValueError('freeze_thrust requires the trim coefficients')
+    frozen = np.append(_FROZEN, _I_XDT) if freeze_thrust else _FROZEN
+    estimated = _ESTIMATED[_ESTIMATED != _I_XDT] if freeze_thrust else _ESTIMATED
     del x_theta
     global _GUST
     x = np.asarray(x, dtype=float).reshape(-1)
@@ -530,7 +538,7 @@ def ekf_step(
             p = p2
         q_gust = g_sig**2 * (1.0 - np.exp(-2.0 * float(dt) / tau))
     n_x = x.size
-    x, p = _pin_frozen(x, p, param_fixed)
+    x, p = _pin_frozen(x, p, param_fixed, frozen)
     dt = float(dt)
     if r is None:
         r = measurement_covariance()
@@ -544,9 +552,9 @@ def ekf_step(
     x_pred, f = _predict(
         x, dt, float(dde), dde_dot=float(dde_dot),
         dde_prev=dde_prev, ddt=float(ddt), ddt_prev=ddt_prev,
-        dde_hist=dde_hist, ddt_hist=ddt_hist,
+        dde_hist=dde_hist, ddt_hist=ddt_hist, estimated=estimated,
     )
-    x_pred, _ = _pin_frozen(x_pred, p, param_fixed)
+    x_pred, _ = _pin_frozen(x_pred, p, param_fixed, frozen)
     q_proc = np.zeros((n_x, n_x))
     q_proc[:N_STATE, :N_STATE] = process_noise(dt, q_std=q_std)
     if q_gust is not None:
@@ -556,7 +564,7 @@ def ekf_step(
         # дополнительный шум движения (порывы ветра), блок [δα, δq, δV, δθ]
         p_pred[N_PARAM:, N_PARAM:] += np.asarray(q_motion_extra, dtype=float)
     p_pred = 0.5 * (p_pred + p_pred.T)
-    _, p_pred = _pin_frozen(x_pred, p_pred, param_fixed)
+    _, p_pred = _pin_frozen(x_pred, p_pred, param_fixed, frozen)
 
     z = np.array([float(da), float(dq), float(dv), float(dtheta)], dtype=float)
     z_pred = _predict_z(x_pred)
@@ -572,6 +580,8 @@ def ekf_step(
     except np.linalg.LinAlgError:
         return x_pred, p_pred, innov_post, innov_prior, sqrt_s
 
+    if innovation_stats is not None:
+        innovation_stats.append(float(delta @ np.linalg.solve(s, delta)))
     innov_prior = delta.copy()
     sqrt_s = np.sqrt(np.maximum(np.diag(s), 1e-30))
     x_new = x_pred + k @ delta
@@ -579,6 +589,6 @@ def ekf_step(
     p_new = 0.5 * (
         (ik @ p_pred @ ik.T + k @ r @ k.T) + (ik @ p_pred @ ik.T + k @ r @ k.T).T
     )
-    x_new, p_new = _pin_frozen(x_new, p_new, param_fixed)
+    x_new, p_new = _pin_frozen(x_new, p_new, param_fixed, frozen)
     innov_post = z - _predict_z(x_new)
     return x_new, p_new, innov_post, innov_prior, sqrt_s

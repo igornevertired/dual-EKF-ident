@@ -13,3 +13,8 @@ __pycache__/
 .venv_docx/
 src/plots/
 .cursor/
+/flight_data/
+/maneuvers/
+/validation_cache/
+/paired_data/
+/study/
