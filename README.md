@@ -208,3 +208,7 @@ python run_full_sim.py
 - [EKF уравнения](docs/EKF1_NAVIGATION_EQUATIONS.docx)
 - [Отчёт: модели, алгоритмы, результаты](docs/Отчёт_имитационное_моделирование.docx) — сборка: `docs/build_report_figures.py` → `docs/_report_stats.py` → `docs/build_report_docx.py`
 - [Модели и алгоритмы (расширенная версия с формулами)](docs/Отчет_модели_и_алгоритмы_дополненный.docx) — сборка: `docs/build_report_models_docx.py`
+
+## Проверка идентификации
+
+[Парные эксперименты, условия моделирования и порядок запуска](docs/paired_validation/README.md)
