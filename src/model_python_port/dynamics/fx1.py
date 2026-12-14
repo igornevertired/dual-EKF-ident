@@ -170,8 +170,11 @@ def fx1(x, u, time, la):
     cz = cz_be * be + cz_deltan * delta_n
 
     rho = r00 * ((288.16 - 0.0066 * h) / 288.16) ** 4.255
-    v = np.sqrt(vx1**2 + vy1**2 + vz1**2)
-    v = max(v, eps_v)
+    # Dynamic pressure and reduced angular rates require air-relative speed.
+    ground_speed = max(np.sqrt(vx1**2 + vy1**2 + vz1**2), eps_v)
+    v = va
+    if la.get("legacy_ground_q", False):  # reproduce historical validation only
+        v = ground_speed
     qdyn = 0.5 * rho * v**2 * s * np.linalg.norm(gtg)
 
     fx = cx * qdyn
@@ -289,7 +292,7 @@ def fx1(x, u, time, la):
     if time > tglide:
         theta_path = np.arcsin(np.clip(dh / np.sqrt(dxg**2 + dzg**2 + eps_v**2), -1.0, 1.0))
         thetatr = -3.0 * np.pi / 180.0
-        dd = v * np.sin(theta_path - thetatr)
+        dd = ground_speed * np.sin(theta_path - thetatr)
 
     dvwx1, dvwy1, dvwz1 = 0.0, 0.0, 0.0
 

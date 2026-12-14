@@ -28,12 +28,17 @@ def prepare(case):
     q = np.r_[q[0]-v@q[1:], q[1:]+q[0]*v+np.cross(v,q[1:])]
     q /= np.linalg.norm(q)
     cbn = _quat_to_cbn(q)
-    imu = DiplomaIMU(61000+k,.01*scale,50*scale,170)
+    adis = scale == 'adis'
+    gb,ab = (1.,100.) if adis else (.01*scale,50*scale)
+    gd,ad = (.8,3.2) if adis else (.005,20.)
+    imu = DiplomaIMU(61000+k,gb,ab,170,adis=adis)
     gps = np.random.default_rng(71000+k)
     errors = nav_filter.initial_state()
-    p = nav_filter.initial_covariance(sig_gyro=np.deg2rad(np.hypot(.01*scale,.005))/3600,
-                                      sig_accel=np.hypot(50*scale,20)*1e-6*G)
+    p = nav_filter.initial_covariance(sig_gyro=np.deg2rad(np.hypot(gb,gd))/3600,
+                                      sig_accel=np.hypot(ab,ad)*1e-6*G)
     process = np.diag(np.repeat([2e-4,8.7e-7],3)**2/.1)
+    if adis:
+        process = np.diag(np.repeat([.008/60,np.deg2rad(.09)/60],3)**2/.1)
     samples, weights = [], []
     for i, reading in enumerate(sensors,1):
         w,a = imu.generate(reading[:3],reading[3:])

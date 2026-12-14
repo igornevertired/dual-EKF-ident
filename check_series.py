@@ -14,7 +14,7 @@ NAMES = ("Lα", "Lδe", "Mα", "Mq", "Mδe", "Xα", "Xδe", "Θα")
 
 
 class DiplomaIMU:
-    def __init__(self, seed, gyro_bias_dph, accel_bias_ug, duration=60):
+    def __init__(self, seed, gyro_bias_dph, accel_bias_ug, duration=60, *, adis=False):
         rng = np.random.default_rng(seed)
         steps = round(duration / DT)
         dph = np.pi / 180 / 3600
@@ -27,6 +27,8 @@ class DiplomaIMU:
             self.matrices.append(np.diag(1 + rng.normal(0, scale, 3)) @ mis)
         constant = rng.standard_normal(6) * np.repeat([gyro_bias_dph*dph, accel_bias_ug*ug], 3)
         stationary_sd = np.repeat([0.005*dph, 20*ug], 3)
+        if adis:
+            stationary_sd = np.repeat([.8*dph, 3.2*ug], 3)
         rho = np.exp(-DT/300)
         innovation_sd = stationary_sd * np.sqrt(-np.expm1(-2*DT/300))
         drift = rng.standard_normal((steps, 6)) * innovation_sd
@@ -34,6 +36,8 @@ class DiplomaIMU:
         for k in range(1, steps):
             drift[k] += rho * drift[k-1]
         sample_sd = np.repeat([np.deg2rad(0.003)/60, 20*ug], 3) / np.sqrt(DT)
+        if adis:
+            sample_sd = np.repeat([np.deg2rad(.09)/60, .008/60], 3) / np.sqrt(DT)
         self.errors = constant + drift + rng.standard_normal((steps, 6))*sample_sd
         self.k = 0
 

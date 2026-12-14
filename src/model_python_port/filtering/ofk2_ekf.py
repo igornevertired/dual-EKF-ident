@@ -371,7 +371,8 @@ def _rhs_batch(par: np.ndarray, s: np.ndarray, dde: float, dde_dot: float, ddt: 
 def _propagate_hist_batch(xb: np.ndarray, dt: float, de_hist: np.ndarray, dt_hist: np.ndarray | None) -> np.ndarray:
     """RK4 по отсчётам истории δe, δT сразу для пачки состояний xb (B, N_STATE)."""
     de_hist = np.asarray(de_hist, dtype=float)
-    n = de_hist.size - 1
+    # Either one history or one column per batch member.
+    n = len(de_hist) - 1
     tt = np.zeros_like(de_hist) if dt_hist is None else np.asarray(dt_hist, dtype=float)
     h = dt / n
     par = xb[:, :N_PARAM]
