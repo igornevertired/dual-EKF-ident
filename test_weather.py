@@ -33,7 +33,11 @@ class Weather(unittest.TestCase):
         np.testing.assert_allclose(f[:,25,25],np.exp(-DT/TAU),atol=1e-8)
 
     def test_shared_identical(self):
-        z,u = read(GROUPS['wind'][0])
+        # Equality is an invariant for any identical inputs. No dependence on an
+        # on-disk campaign or its navigation-cache version.
+        rng = np.random.default_rng(6000)
+        z = rng.normal(size=(300,2,4))*[1e-5,2e-5,1e-3,1e-5]
+        u = rng.normal(size=(6001,2))*[1e-5,1e-4]
         with np.load(DOC/'calibration.npz') as cfg:
             x,p,v = replay(np.stack([z[:,0]]*2),np.stack([u]*2),np.stack([prior(ref,6000)]*2),
                            np.arange(2),cfg,'shared','dip')

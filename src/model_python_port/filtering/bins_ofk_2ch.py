@@ -174,7 +174,7 @@ def build_bins_ofk_2ch_matrices(
     return f_ml, g_ml.astype(float), h_ml.astype(float), q_ml.astype(float)
 
 
-def build_bins_ofk_6ch_matrices(
+def legacy_bins_ofk_6ch_matrices(
     a_body_b: np.ndarray,
     cbn: np.ndarray,
     np_bins: np.ndarray,
@@ -229,3 +229,9 @@ def build_bins_ofk_6ch_matrices(
     h15[5, 14] = 1.0
 
     return f15.astype(float), g15.astype(float), h15.astype(float), q6.astype(float)
+
+
+def build_bins_ofk_6ch_matrices(a_body_b, cbn, np_bins, dt_nav):
+    """Use actual N/up/E mechanization. Legacy equations are for regression only."""
+    from .nav_linearization import matrices
+    return matrices(a_body_b, cbn, np_bins, dt_nav)

@@ -7,11 +7,13 @@ CASES = [(i//20+1, i, 1) for i in range(100)]
 CASES += [(0, i, 1) for i in range(20)] + [(1, i, 3) for i in range(20)]
 
 
-def tag(case):
-    return '_'.join(map(str, case))
+def tag(case, historical=False):
+    return ('' if historical else 'nhe_') + '_'.join(map(str, case))
 
 
-def prepare(case):
+def prepare(case, *, historical=False):
+    from src.model_python_port.filtering.bins_ofk_2ch import legacy_bins_ofk_6ch_matrices
+    build = legacy_bins_ofk_6ch_matrices if historical else nav_filter.ofk_matrices
     wind, k, scale = case
     model, trim, _ = setup()
     with np.load(OUT/f'flight{wind}.npz') as f:
@@ -48,7 +50,7 @@ def prepare(case):
         x = truth[i//10]
         vn,vh,ve = sim.c_gb(x[8],x[6],x[7]).T @ x[:3]
         pos,sd = sim.gnss(x[12],x[13],x[10],vn,ve,vh,rng=gps)
-        f,g,h,_ = nav_filter.ofk_matrices(last,cbn,nav,.1)
+        f,g,h,_ = build(last,cbn,nav,.1)
         pred,cov = nav_filter.kf_predict(f,g,process,errors,p,.1)
         errors,p = nav_filter.kf_update(h,nav_filter.build_measurement_covariance(sd),
                                          pred,cov,sim.build_innovation(nav,pos))
@@ -67,7 +69,7 @@ def prepare(case):
     controls[:,0] += np.deg2rad(rng.normal(0,.01))
     assert controls.shape == (6001,2) and np.shape(samples)==(300,2,4)
     assert np.isfinite(samples).all() and np.isfinite(weights).all()
-    np.savez(OUT/f'obs_{tag(case)}.npz',samples=samples,weights=weights,controls=controls)
+    np.savez(OUT/f'obs_{tag(case,historical)}.npz',samples=samples,weights=weights,controls=controls)
     return case
 
 
