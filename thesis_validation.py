@@ -48,7 +48,9 @@ if __name__=='__main__':
     assert np.isfinite(a).all()
     np.testing.assert_allclose(abs(a[:,:,0,0]),30.)
     np.testing.assert_allclose(a[:,:2,:99],a[:,2:,:99],atol=1e-8)
-    np.savez_compressed(D/'results.npz',runs=a,seeds=list(SEEDS),names=NAMES)
+    x=np.load(DATA/'confirm1.npz')['x']
+    elevator=np.rad2deg(controls_from(x,setup()[1])[:,0])
+    np.savez_compressed(D/'results.npz',runs=a,seeds=list(SEEDS),names=NAMES,elevator=elevator)
     e=abs(a[:,:,-1,0]);b=a[:,:,-1,1]
     print(e.mean(0),e.mean((0,2)),(e<=b).sum(0))
     with open(D/'results.csv','w',encoding='utf-8-sig',newline='') as f:

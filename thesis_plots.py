@@ -16,8 +16,8 @@ def base(ax):
     for i in [0,10]:ax.axvspan(i,i+5,color='#dfeee9',zorder=-2)
 fig,(ax,ay)=plt.subplots(2,1,figsize=(7.1,4.3),sharex=True)
 for p in (ax,ay):base(p)
-x=np.load(DATA/'confirm1.npz')['x']
-ax.plot(np.arange(len(x))/100-10,np.rad2deg(controls_from(x,setup()[1])[:,0]),color=green)
+elevator=np.load(D/'results.npz')['elevator']
+ax.plot(np.arange(len(elevator))/100-10,elevator,color=green)
 ax.set_ylabel('Δδe, °');ax.set_yticks([-5,0,5])
 for j,col,label in [(1,red,'Один дублет'),(3,blue,'Два дублета')]:
     ay.plot(t,np.abs(e[:,j,:,2]).mean(0),color=col,label=label,ls='--' if j==1 else '-')
