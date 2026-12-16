@@ -26,7 +26,7 @@ ug=1e-6*G
 sd=np.repeat([.005*dph,20*ug],3)
 white=np.repeat([np.deg2rad(.003)/60,20*ug],3)/np.sqrt(.001)
 process=np.diag(np.repeat([2e-4,8.7e-7],3)**2/.1)
-def trial(k, cases=None, outfile=None):
+def trial(k, cases=None, outfile=None, trace=None):
     rng=np.random.default_rng(18000+k)
     matrices=DiplomaIMU(61000+k,.01,50,1).matrices
     bias=rng.normal(size=6)*np.repeat([.01*dph,50*ug],3)
@@ -47,6 +47,9 @@ def trial(k, cases=None, outfile=None):
             pred,cov=nav_filter.kf_predict(f,g,process,err,p,.1)
             err,p=nav_filter.kf_update(h,nav_filter.build_measurement_covariance(sig),pred,cov,sim.build_innovation(nav,pos))
             if x is not None and i%2==0:
+                if trace is not None:
+                    idx=[3,13,4,14]
+                    trace.append(np.array([s[:4],nav[:4],nav[:4]-err[idx],pos[[3,5,4,2]],3*np.sqrt(p.diagonal()[idx])]))
                 pair=[]
                 for b in (False,True):
                     nc,wc,cc,ac=sim.consumer_outputs(nav,r[:3],c,r[3:],err,feedback=b)
@@ -77,5 +80,6 @@ if __name__=='__main__':
     check()
     with ProcessPoolExecutor(10) as pool:
         for i in pool.map(trial,range(NTRIAL)):print(i,flush=True)
+
 
 
